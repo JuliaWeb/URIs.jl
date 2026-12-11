@@ -539,6 +539,13 @@ urltests = URLTest[
         @test unescapeuri(escapeuri("👽")) == "👽"
         @test unescapeuri("α%20β%CE%B3") == "α βγ"
         @test unescapeuri(SubString("prefixα%20β%CE%B3", 7)) == "α βγ"
+        @test unescapeuri("%00a%25%32%30%ff") == "\0a%20\xff"
+        @test unescapeuri("\xff%2f\xfe%00") == "\xff/\xfe\0"
+        plain = SubString("prefixαβ", 7)
+        @test unescapeuri(plain) === plain
+        @test unescapeuri(SubString("x%41%42y", 2, 7)) == "AB"
+        @test_throws ArgumentError unescapeuri(SubString("x%41y", 2, 3))
+        @test queryparampairs("a%2Bb=c+d%26e%3Df&%61=%2520") == ["a+b" => "c d&e=f", "a" => "%20"]
         # Other string types, such as the InlineStrings that CSV.jl returns
         @test unescapeuri(Test.GenericString("α%20β%CE%B3")) == "α βγ"
         @test unescapeuri(Test.GenericString("α β")) == "α β"
@@ -553,6 +560,14 @@ urltests = URLTest[
         @test_throws ArgumentError unescapeuri("50%")
         @test_throws ArgumentError queryparams("q=50%")
         @test_throws ArgumentError unescapeuri("%gg")
+        @test_throws ArgumentError unescapeuri("%20prefix%%%%%%")
+        err = try
+            unescapeuri("α%é1end")
+        catch e
+            e
+        end
+        @test err isa ArgumentError
+        @test err.msg == "invalid percent escape: \"%é1\""
         # Only two hex digits: whitespace was skipped ("% A" gave "\n"), and
         # bytes that are not UTF-8 threw InvalidCharError.
         for bad in ("% A", "%+A", "%\r3", "%-0", "%\xff\xfe", "%\xf0\x80\x9f\x98a", "%é1", "%1é")

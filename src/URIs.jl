@@ -703,39 +703,51 @@ Percent-decode a string according to the URI escaping rules. Each `%` must be
 followed by two hexadecimal digits, or `unescapeuri` throws an `ArgumentError`.
 """
 function unescapeuri(str::Union{String,SubString{String}})
-    occursin("%", str) || return str
-    out = IOBuffer()
-    io = IOBuffer(str)
-    while !eof(io)
-        c = read(io, Char)
-        if c == '%'
-            start = position(io) + 1
-            eof(io) || read(io, Char)
-            eof(io) || read(io, Char)
-            digits = SubString(str, start, prevind(str, position(io) + 1))
-            write(out, _percent_escape_byte(digits))
-        else
-            write(out, c)
+    i = findfirst('%', str)
+    i === nothing && return str
+    bytes = codeunits(str)
+    n = length(bytes)
+    # Only ASCII %HH sequences change. Copy all other bytes verbatim, including
+    # bytes that aren't valid UTF-8. Each escape shortens the result by two.
+    # Skip two bytes after each % when sizing the output, so even a malformed
+    # sequence like %%% cannot count as three escapes and undersize the buffer.
+    len = n
+    k = i
+    while k <= n - 2
+        if bytes[k] == UInt8('%')
+            len -= 2
+            k += 2
         end
+        k += 1
     end
-    return String(take!(out))
+    out = Base.StringVector(len)
+    copyto!(out, 1, bytes, 1, i - 1)
+    j = i
+    while i <= n
+        b = bytes[i]
+        if b == UInt8('%')
+            i <= n - 2 || _invalid_percent_escape(str, i)
+            hi = _hex_value(bytes[i + 1])
+            lo = _hex_value(bytes[i + 2])
+            (hi == 0xff || lo == 0xff) && _invalid_percent_escape(str, i)
+            b = (hi << 4) | lo
+            i += 2
+        end
+        out[j] = b
+        i += 1
+        j += 1
+    end
+    return String(out)
 end
 
-# `IOBuffer` reads `String` memory, so copy other string types.
 unescapeuri(str::AbstractString) = occursin('%', str) ? unescapeuri(String(str)) : str
 
 @inline _hex_value(b::UInt8) = 0x30 <= b <= 0x39 ? b - 0x30 : 0x61 <= (b | 0x20) <= 0x66 ? (b | 0x20) - 0x57 : 0xff
 
-# Exactly two hex digits. `parse(UInt8, digits; base=16)` also skips
-# whitespace ("% A" decoded to a newline) and throws InvalidCharError for
-# bytes that are not UTF-8.
-function _percent_escape_byte(digits::AbstractString)::UInt8
-    if ncodeunits(digits) == 2
-        hi = _hex_value(codeunit(digits, 1))
-        lo = _hex_value(codeunit(digits, 2))
-        hi != 0xff && lo != 0xff && return (hi << 4) | lo
-    end
-    throw(ArgumentError("invalid percent escape: $(repr("%" * digits))"))
+@noinline function _invalid_percent_escape(str, i)
+    # Show up to two complete characters after the percent sign.
+    escape = SubString(str, i, min(nextind(str, i, 2), lastindex(str)))
+    throw(ArgumentError("invalid percent escape: $(repr(escape))"))
 end
 
 ispathsafe(c::Char) = c == '/' || issafe(c)
