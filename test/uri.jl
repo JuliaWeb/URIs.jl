@@ -595,6 +595,14 @@ urltests = URLTest[
         @test queryparampairs(URI("http://example.com"))::Vector{Pair{String, String}} == Vector()
         @test queryparampairs(URI("http://example.com?a=b&a=c&a=d")) == ["a" => "b", "a" => "c", "a" => "d"]
         @test queryparampairs("token=a=b") == ["token" => "a=b"]
+        for q in ("", "&&", SubString("path?&&", 6))
+            @test isempty(queryparams(q))
+            @test isempty(queryparampairs(q))
+        end
+        q = SubString("path?&a=☺&&b=&flag&=v&a=b=c&", 6)
+        @test queryparams(q) == Dict("a" => "b=c", "b" => "", "flag" => "", "" => "v")
+        @test queryparampairs(q) == ["a" => "☺", "b" => "", "flag" => "", "" => "v", "a" => "b=c"]
+        @test_throws ArgumentError queryparampairs("a=b&&bad=%GG&")
     end
 
     @testset "Parse Errors" begin
