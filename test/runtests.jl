@@ -120,3 +120,40 @@ allocated_normalization(p) = @allocated URIs.normpath(p)
     @test URIs.normpath(dotted) == "/"
     @test @elapsed(URIs.normpath(dotted)) < 1.0
 end
+
+allocated_decodeplus(s) = @allocated URIs.decodeplus(s)
+
+@testset "pure-Julia URI parsing and decodeplus fast path" begin
+    # Invalid UTF-8 bytes are rejected.
+    @test_throws URIs.ParseError parse(URI, String(UInt8[0x68, 0x74, 0x74, 0x70, 0x3a, 0x2f, 0x2f, 0xff]))
+
+    # Edge cases for scheme, bracketed hosts, userinfo, and SubString inputs.
+    for s in (
+        "", ":", ":foo", "a:b", "a//b", "//host/path", "///path",
+        "http://[::1]:8080/a?b=1#c", "http://user:pass@[2001:db8::1]/p",
+        "http://example.com?", "http://example.com#", "http://example.com?#",
+        "http://example.com/é/🌟?k=v#frag",
+    )
+        u_str = parse(URI, s)
+        wrapped = "xx" * s * "xx"
+        sub = SubString(wrapped, 3, prevind(wrapped, 3 + ncodeunits(s)))
+        u_sub = parse(URI, sub)
+        for f in (:scheme, :userinfo, :host, :port, :path, :query, :fragment)
+            @test getfield(u_str, f) == getfield(u_sub, f)
+            @test URIs.isabsent(getfield(u_str, f)) == URIs.isabsent(getfield(u_sub, f))
+        end
+    end
+
+    # Malformed authorities are rejected.
+    for bad in ("http://[localhost]/", "http://[::1]x/", "http://a[b]:80/", "http://[a:b", "http://[::1]:80:90/")
+        @test_throws URIs.ParseError parse(URI, bad)
+    end
+
+    # decodeplus skips allocating when '+' is absent.
+    for s in ("", "plain", "a=1&b=2", "hello%20world")
+        @test URIs.decodeplus(s) === s
+        allocated_decodeplus(s)
+        @test allocated_decodeplus(s) == 0
+    end
+    @test URIs.decodeplus("a+b+c") == "a b c"
+end

@@ -250,8 +250,8 @@ end
 URI(;kw...) = URI(emptyuri; kw...)
 URI(str::AbstractString; kw...) = isempty(kw) ? parse(URI, str) : URI(URI(str); kw...)
 
-# Based on regex from RFC 3986:
-# https://tools.ietf.org/html/rfc3986#appendix-B
+# Kept for backwards compatibility with internal RegexAndMatchData helpers/tests;
+# `parse_uri_reference` uses `_parse_uri_components` below and does not call PCRE2.
 function uri_reference_regex_f()
     RegexAndMatchData(r"""^
     (?: ([^:/?#]+) :) ?                     # 1. scheme
@@ -265,30 +265,128 @@ function uri_reference_regex_f()
     $"""x)
 end
 
-if isdefined(Base, :OncePerTask)
-    const task_local_regex = OncePerTask{RegexAndMatchData}(uri_reference_regex_f)
-else
-    const uri_reference_regex = RegexAndMatchData[]
-    function access_threaded(f, v::Vector)
-        tid = Threads.threadid()
-        0 < tid <= length(v) || _length_assert()
-        if @inbounds isassigned(v, tid)
-            @inbounds x = v[tid]
-        else
-            x = f()
-            @inbounds v[tid] = x
+@inline function _uri_substr(str::Union{String, SubString{String}}, lo::Int, hi_excl::Int)::SubString{String}
+    lo >= hi_excl && return SubString(str, 1, 0)
+    return SubString(str, lo, prevind(str, hi_excl))
+end
+
+# Pure-Julia RFC 3986 Appendix B URI reference splitter.
+# Avoids PCRE2 (`libpcre2-8`) overhead and dependency in trimmed/AOT builds.
+function _parse_uri_components(str::Union{String, SubString{String}})::URI
+    bytes = codeunits(str)
+    n = length(bytes)
+    pos = 1
+
+    # 1. scheme: (?: ([^:/?#]+) :) ?
+    scheme = absent
+    i = 1
+    @inbounds while i <= n
+        b = bytes[i]
+        if b == UInt8(':')
+            if i > 1
+                scheme = _uri_substr(str, 1, i)
+                pos = i + 1
+            end
+            break
+        elseif b == UInt8('/') || b == UInt8('?') || b == UInt8('#')
+            break
         end
-        return x
+        i += 1
     end
-    @noinline _length_assert() =  @assert false "0 < tid <= v"
 
-    task_local_regex() = access_threaded(uri_reference_regex_f, uri_reference_regex)
+    # 2-4. authority: (?: // (?: ([^/?#@]*) @)? (?: \[([^:\]]*:[^\]]*)\] | ([^:/?#\[]*)) (?: :([^/?#]*))? )?
+    userinfo = absent
+    host = absent
+    port = absent
+    if pos + 1 <= n && @inbounds(bytes[pos] == UInt8('/') && bytes[pos + 1] == UInt8('/'))
+        pos += 2
+        auth_end = pos
+        @inbounds while auth_end <= n
+            b = bytes[auth_end]
+            (b == UInt8('/') || b == UInt8('?') || b == UInt8('#')) && break
+            auth_end += 1
+        end
 
-    function __init__()
-        nt = isdefined(Base.Threads, :maxthreadid) ? Threads.maxthreadid() : Threads.nthreads()
-        resize!(empty!(uri_reference_regex), nt)
-        return
+        # Optional userinfo up to the first '@' in authority.
+        j = pos
+        @inbounds while j < auth_end
+            if bytes[j] == UInt8('@')
+                userinfo = _uri_substr(str, pos, j)
+                pos = j + 1
+                break
+            end
+            j += 1
+        end
+
+        # Host: bracketed IPv6/IPvFuture containing ':', or reg-name up to ':' / '['.
+        if pos < auth_end && @inbounds(bytes[pos] == UInt8('['))
+            has_colon = false
+            rbrack = 0
+            k = pos + 1
+            @inbounds while k < auth_end
+                b = bytes[k]
+                if b == UInt8(']')
+                    rbrack = k
+                    break
+                elseif b == UInt8(':')
+                    has_colon = true
+                end
+                k += 1
+            end
+            if rbrack > 0 && has_colon
+                host = _uri_substr(str, pos + 1, rbrack)
+                pos = rbrack + 1
+            else
+                # Leaves '[' for path so the authority/path check below rejects it.
+                host = SubString(str, 1, 0)
+            end
+        else
+            k = pos
+            @inbounds while k < auth_end
+                b = bytes[k]
+                (b == UInt8(':') || b == UInt8('[')) && break
+                k += 1
+            end
+            host = _uri_substr(str, pos, k)
+            pos = k
+        end
+
+        # Optional port starting with ':'.
+        if pos < auth_end && @inbounds(bytes[pos] == UInt8(':'))
+            port = _uri_substr(str, pos + 1, auth_end)
+            pos = auth_end
+        end
     end
+
+    # 5. path: ([^?#]*)
+    j = pos
+    @inbounds while j <= n
+        b = bytes[j]
+        (b == UInt8('?') || b == UInt8('#')) && break
+        j += 1
+    end
+    path = _uri_substr(str, pos, j)
+    pos = j
+
+    # 6. query: (?: \?([^#]*) )?
+    query = absent
+    if pos <= n && @inbounds(bytes[pos] == UInt8('?'))
+        pos += 1
+        j = pos
+        @inbounds while j <= n && bytes[j] != UInt8('#')
+            j += 1
+        end
+        query = _uri_substr(str, pos, j)
+        pos = j
+    end
+
+    # 7. fragment: (?: #(.*) )?
+    fragment = absent
+    if pos <= n && @inbounds(bytes[pos] == UInt8('#'))
+        fragment = _uri_substr(str, pos + 1, n + 1)
+    end
+
+    return URI(str, scheme, userinfo, host, port, path, query, fragment)
 end
 
 
@@ -319,17 +417,8 @@ function parse_uri_reference(str::Union{String, SubString{String}};
         ))
         rethrow()
     end
-    uri_reference_re = task_local_regex()
-    if !exec(uri_reference_re, str)
-        throw(ParseError("URI contains invalid character"))
-    end
-    uri = URI(str, group(1, uri_reference_re, str, absent),
-                   group(2, uri_reference_re, str, absent),
-                   group(3, uri_reference_re, str, absent),
-                   group(4, uri_reference_re, str, absent),
-                   group(5, uri_reference_re, str, absent),
-                   group(6, uri_reference_re, str, absent),
-                   group(7, uri_reference_re, str, absent))
+    isvalid(str) || throw(ParseError("URI contains invalid character"))
+    uri = _parse_uri_components(str)
     if !isabsent(uri.userinfo) && !_is_valid_userinfo(uri.userinfo)
         throw(ParseError("Invalid URI userinfo in $(_redacted(str))"))
     end
@@ -694,7 +783,7 @@ escapeuri(p::Pair) = escapeuri((p,))
 # Fallback method that expects the query argument to iterate key-value pairs
 escapeuri(query) = isempty(query) ? absent : join((escapeuri(k, v) for (k,v) in query), "&")
 
-decodeplus(q) = replace(q, '+' => ' ')
+decodeplus(q) = findfirst('+', q) === nothing ? q : replace(q, '+' => ' ')
 
 """
     unescapeuri(str)
