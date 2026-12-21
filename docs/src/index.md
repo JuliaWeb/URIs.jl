@@ -74,6 +74,7 @@ queryparams
 queryparampairs
 absuri
 escapeuri
+URIs.isunreserved
 unescapeuri
 escapepath
 resolvereference
