@@ -646,6 +646,18 @@ end
                           (isascii(c) && (isletter(c) || isnumeric(c)))
 
 """
+    URIs.isunreserved(c::Char) -> Bool
+
+Return `true` if `c` is an RFC 3986 Section 2.3 unreserved character:
+`ALPHA / DIGIT / "-" / "." / "_" / "~"`.
+
+Unlike `URIs.issafe` (which percent-encodes `'~'` per RFC 1738),
+`isunreserved` leaves `'~'` unescaped, matching RFC 3986 and AWS SigV4
+canonical URI encoding.
+"""
+@inline isunreserved(c::Char) = _is_unreserved(c)
+
+"""
     escapeuri(x)
 
 Apply URI percent-encoding to escape special characters in `x`.
@@ -661,12 +673,12 @@ escapeuri(c::Char) = escapeuri(string(c), _ -> false)
 # is percent-encoded byte by byte. Writing bytes keeps this method resolvable under
 # `--trim`; `join` over a generator reaches `Base.AnnotatedString`, which trimming
 # cannot resolve.
-function escapeuri(str::AbstractString, safe::Function=issafe)
+function escapeuri(str::AbstractString, safe::F=issafe) where {F<:Function}
     s = str isa Union{String,SubString{String}} ? str : String(codeunits(str))
     bytes = codeunits(s)
     firstescape = 1
     # Built-in policies keep only ASCII bytes, so their safe prefix can be copied.
-    if s isa String && (safe === issafe || safe === ispathsafe)
+    if s isa String && (safe === issafe || safe === ispathsafe || safe === isunreserved)
         while firstescape <= length(bytes) && safe(Char(bytes[firstescape]))
             firstescape += 1
         end
@@ -708,11 +720,33 @@ Percent-encode and concatenate a value pair(s) as they would conventionally be
 encoded within the query part of a URI.
 """
 escapeuri(key, value) = string(escapeuri(key), "=", escapeuri(value))
-escapeuri(key, values::Vector) = escapeuri(key => v for v in values)
+function escapeuri(key, values::Vector)
+    isempty(values) && return absent
+    ek = escapeuri(key)
+    io = IOBuffer()
+    for i in eachindex(values)
+        i == firstindex(values) || write(io, UInt8('&'))
+        write(io, ek)
+        write(io, UInt8('='))
+        write(io, escapeuri(values[i]))
+    end
+    return String(take!(io))
+end
 escapeuri(nt::NamedTuple) = escapeuri(pairs(nt))
 escapeuri(p::Pair) = escapeuri((p,))
-# Fallback method that expects the query argument to iterate key-value pairs
-escapeuri(query) = isempty(query) ? absent : join((escapeuri(k, v) for (k,v) in query), "&")
+# Fallback method that expects the query argument to iterate key-value pairs.
+# Write directly to an IOBuffer rather than `join` over a generator so query
+# encoding stays resolvable under `juliac --trim=safe`.
+function escapeuri(query)
+    io = IOBuffer()
+    first_entry = true
+    for (k, v) in query
+        first_entry || write(io, UInt8('&'))
+        first_entry = false
+        write(io, escapeuri(k, v))
+    end
+    return first_entry ? absent : String(take!(io))
+end
 
 decodeplus(q) = findfirst('+', q) === nothing ? q : replace(q, '+' => ' ')
 
