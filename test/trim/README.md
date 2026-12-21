@@ -1,6 +1,6 @@
 This fixture compiles and executes path normalization with runtime inputs on
 Julia 1.13. It covers `URIs.normpath` for strings and URIs, and absolute-path
-joining and reference resolution. It does not assert that every URIs API trims.
+joining, reference resolution, custom escaping predicates, and query encoding. It does not assert that every URIs API trims.
 
 From the repository root:
 

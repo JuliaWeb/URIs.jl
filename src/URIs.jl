@@ -648,12 +648,10 @@ end
 """
     URIs.isunreserved(c::Char) -> Bool
 
-Return `true` if `c` is an RFC 3986 Section 2.3 unreserved character:
-`ALPHA / DIGIT / "-" / "." / "_" / "~"`.
-
-Unlike `URIs.issafe` (which percent-encodes `'~'` per RFC 1738),
-`isunreserved` leaves `'~'` unescaped, matching RFC 3986 and AWS SigV4
-canonical URI encoding.
+Return `true` for the ASCII letters, digits, and `-._~` characters defined as
+unreserved by [RFC 3986 §2.3](https://www.rfc-editor.org/rfc/rfc3986#section-2.3).
+Use `escapeuri(text, URIs.isunreserved)` to preserve `~`. The default
+`escapeuri(text)` encodes it as `%7E`.
 """
 @inline isunreserved(c::Char) = _is_unreserved(c)
 
@@ -720,18 +718,7 @@ Percent-encode and concatenate a value pair(s) as they would conventionally be
 encoded within the query part of a URI.
 """
 escapeuri(key, value) = string(escapeuri(key), "=", escapeuri(value))
-function escapeuri(key, values::Vector)
-    isempty(values) && return absent
-    ek = escapeuri(key)
-    io = IOBuffer()
-    for i in eachindex(values)
-        i == firstindex(values) || write(io, UInt8('&'))
-        write(io, ek)
-        write(io, UInt8('='))
-        write(io, escapeuri(values[i]))
-    end
-    return String(take!(io))
-end
+escapeuri(key, values::Vector) = escapeuri(key => v for v in values)
 escapeuri(nt::NamedTuple) = escapeuri(pairs(nt))
 escapeuri(p::Pair) = escapeuri((p,))
 # Fallback method that expects the query argument to iterate key-value pairs.

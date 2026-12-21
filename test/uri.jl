@@ -584,6 +584,8 @@ urltests = URLTest[
         @test escapeuri("a~b/c 1", URIs.isunreserved) == "a~b%2Fc%201"
         @test escapeuri("k", String[]) === URIs.absent
         @test escapeuri("k", ["a b", "c~d"]) == "k=a%20b&k=c%7Ed"
+        @test escapeuri("tag", [["x y", "z"], ["~"]]) == "tag=x%20y&tag=z&tag=%7E"
+        @test escapeuri((:key => i for i in 1:2)) == "key=1&key=2"
         @test escapeuri(Pair{String,String}[]) === URIs.absent
         @test escapeuri(["a" => "1 2", "b" => "c/d"]) == "a=1%202&b=c%2Fd"
         # `safe` judges whole characters, so a kept non-ASCII character is unchanged
