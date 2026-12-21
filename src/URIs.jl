@@ -49,8 +49,17 @@ function _is_valid_host(s::AbstractString)
     # The parser removes brackets from IP literals, so ':' distinguishes them
     # from registered names here.
     occursin(':', s) || return _is_valid_encoded_component(s, _is_reg_name_char)
-    first(s) in "vV" && return occursin(r"^[vV][0-9A-Fa-f]+\.[-A-Za-z0-9._~!$&'()*+,;=:]+$", s)
+    first(s) in "vV" && return _is_ipvfuture(s)
     return _is_ipv6_literal(s)
+end
+
+# RFC 3986 IPvFuture after the initial "v" or "V".
+function _is_ipvfuture(s)
+    dot = findfirst('.', s)
+    dot === nothing && return false
+    2 < dot < lastindex(s) || return false
+    all(_is_hex_digit, SubString(s, 2, prevind(s, dot))) || return false
+    return all(_is_userinfo_char, SubString(s, dot + 1))
 end
 
 # RFC 3986 section 3.2.2 IPv6address, with an optional RFC 6874 zone ID ("%25" and the
@@ -134,7 +143,6 @@ end
 
 const DEBUG_LEVEL = Ref(0)
 include("debug.jl")
-include("parseutils.jl")
 
 struct ParseError <: Exception
     msg::String
@@ -250,142 +258,71 @@ end
 URI(;kw...) = URI(emptyuri; kw...)
 URI(str::AbstractString; kw...) = isempty(kw) ? parse(URI, str) : URI(URI(str); kw...)
 
-# Kept for backwards compatibility with internal RegexAndMatchData helpers/tests;
-# `parse_uri_reference` uses `_parse_uri_components` below and does not call PCRE2.
-function uri_reference_regex_f()
-    RegexAndMatchData(r"""^
-    (?: ([^:/?#]+) :) ?                     # 1. scheme
-    (?: // (?: ([^/?#@]*) @) ?              # 2. userinfo
-           (?| (?: \[ ([^:\]]*:[^\]]*) \] ) # 3. host (ipv6)
-             | ([^:/?#\[]*) )               # 3. host
-           (?: : ([^/?#]*) ) ? ) ?          # 4. port
-    ([^?#]*)                                # 5. path
-    (?: \?([^#]*) ) ?                       # 6. query
-    (?: [#](.*) ) ?                         # 7. fragment
-    $"""x)
-end
-
-@inline function _uri_substr(str::Union{String, SubString{String}}, lo::Int, hi_excl::Int)::SubString{String}
-    lo >= hi_excl && return SubString(str, 1, 0)
-    return SubString(str, lo, prevind(str, hi_excl))
-end
-
-# Pure-Julia RFC 3986 Appendix B URI reference splitter.
-# Avoids PCRE2 (`libpcre2-8`) overhead and dependency in trimmed/AOT builds.
-function _parse_uri_components(str::Union{String, SubString{String}})::URI
-    bytes = codeunits(str)
-    n = length(bytes)
-    pos = 1
-
-    # 1. scheme: (?: ([^:/?#]+) :) ?
-    scheme = absent
-    i = 1
-    @inbounds while i <= n
-        b = bytes[i]
-        if b == UInt8(':')
-            if i > 1
-                scheme = _uri_substr(str, 1, i)
-                pos = i + 1
-            end
-            break
-        elseif b == UInt8('/') || b == UInt8('?') || b == UInt8('#')
-            break
-        end
+# Delimiters are ASCII, so the first match and the exclusive end are both
+# character boundaries, even for a view into a larger UTF-8 string.
+@inline function _scan_uri(bytes, i, stop, delimiters)
+    @inbounds while i < stop && !(bytes[i] in delimiters)
         i += 1
     end
+    return i
+end
 
-    # 2-4. authority: (?: // (?: ([^/?#@]*) @)? (?: \[([^:\]]*:[^\]]*)\] | ([^:/?#\[]*)) (?: :([^/?#]*))? )?
-    userinfo = absent
-    host = absent
-    port = absent
-    if pos + 1 <= n && @inbounds(bytes[pos] == UInt8('/') && bytes[pos + 1] == UInt8('/'))
+@inline _component(str, lo, stop) = SubString(str, lo, prevind(str, stop))
+
+# Split a URI reference (RFC 3986 Appendix B). Validation is shared with
+# component-based construction. A missing delimiter leaves its field absent,
+# whereas an explicit delimiter can introduce a present, empty component.
+function _parse_uri_components(str)
+    bytes = codeunits(str)
+    stop = length(bytes) + 1
+    pos = 1
+    scheme = userinfo = host = port = query = fragment = absent
+
+    i = _scan_uri(bytes, pos, stop, UInt8.((':', '/', '?', '#')))
+    if pos < i < stop && bytes[i] == UInt8(':')
+        scheme = _component(str, pos, i)
+        pos = i + 1
+    end
+
+    if pos + 1 < stop && bytes[pos] == bytes[pos + 1] == UInt8('/')
         pos += 2
-        auth_end = pos
-        @inbounds while auth_end <= n
-            b = bytes[auth_end]
-            (b == UInt8('/') || b == UInt8('?') || b == UInt8('#')) && break
-            auth_end += 1
+        auth_end = _scan_uri(bytes, pos, stop, UInt8.(('/', '?', '#')))
+        at = _scan_uri(bytes, pos, auth_end, (UInt8('@'),))
+        if at < auth_end
+            userinfo = _component(str, pos, at)
+            pos = at + 1
         end
 
-        # Optional userinfo up to the first '@' in authority.
-        j = pos
-        @inbounds while j < auth_end
-            if bytes[j] == UInt8('@')
-                userinfo = _uri_substr(str, pos, j)
-                pos = j + 1
-                break
+        if pos < auth_end && bytes[pos] == UInt8('[')
+            close = _scan_uri(bytes, pos + 1, auth_end, (UInt8(']'),))
+            host = _component(str, pos + 1, close)
+            # The unbracketed representation distinguishes literals by ':'.
+            if close == auth_end || !occursin(':', host)
+                throw(ParseError("Invalid URI authority in $(_redacted(str))"))
             end
-            j += 1
-        end
-
-        # Host: bracketed IPv6/IPvFuture containing ':', or reg-name up to ':' / '['.
-        if pos < auth_end && @inbounds(bytes[pos] == UInt8('['))
-            has_colon = false
-            rbrack = 0
-            k = pos + 1
-            @inbounds while k < auth_end
-                b = bytes[k]
-                if b == UInt8(']')
-                    rbrack = k
-                    break
-                elseif b == UInt8(':')
-                    has_colon = true
-                end
-                k += 1
-            end
-            if rbrack > 0 && has_colon
-                host = _uri_substr(str, pos + 1, rbrack)
-                pos = rbrack + 1
-            else
-                # Leaves '[' for path so the authority/path check below rejects it.
-                host = SubString(str, 1, 0)
-            end
+            pos = close + 1
         else
-            k = pos
-            @inbounds while k < auth_end
-                b = bytes[k]
-                (b == UInt8(':') || b == UInt8('[')) && break
-                k += 1
-            end
-            host = _uri_substr(str, pos, k)
-            pos = k
+            colon = _scan_uri(bytes, pos, auth_end, (UInt8(':'),))
+            host = _component(str, pos, colon)
+            pos = colon
         end
-
-        # Optional port starting with ':'.
-        if pos < auth_end && @inbounds(bytes[pos] == UInt8(':'))
-            port = _uri_substr(str, pos + 1, auth_end)
+        if pos < auth_end
+            bytes[pos] == UInt8(':') || throw(ParseError("Invalid URI authority in $(_redacted(str))"))
+            port = _component(str, pos + 1, auth_end)
             pos = auth_end
         end
     end
 
-    # 5. path: ([^?#]*)
-    j = pos
-    @inbounds while j <= n
-        b = bytes[j]
-        (b == UInt8('?') || b == UInt8('#')) && break
-        j += 1
+    i = _scan_uri(bytes, pos, stop, (UInt8('?'), UInt8('#')))
+    path = _component(str, pos, i)
+    if i < stop && bytes[i] == UInt8('?')
+        pos = i + 1
+        i = _scan_uri(bytes, pos, stop, (UInt8('#'),))
+        query = _component(str, pos, i)
     end
-    path = _uri_substr(str, pos, j)
-    pos = j
-
-    # 6. query: (?: \?([^#]*) )?
-    query = absent
-    if pos <= n && @inbounds(bytes[pos] == UInt8('?'))
-        pos += 1
-        j = pos
-        @inbounds while j <= n && bytes[j] != UInt8('#')
-            j += 1
-        end
-        query = _uri_substr(str, pos, j)
-        pos = j
+    if i < stop
+        fragment = _component(str, i + 1, stop)
     end
-
-    # 7. fragment: (?: #(.*) )?
-    fragment = absent
-    if pos <= n && @inbounds(bytes[pos] == UInt8('#'))
-        fragment = _uri_substr(str, pos + 1, n + 1)
-    end
-
     return URI(str, scheme, userinfo, host, port, path, query, fragment)
 end
 
@@ -430,12 +367,6 @@ function parse_uri_reference(str::Union{String, SubString{String}};
     if !isabsent(uri.port) && !all(_is_ascii_digit, uri.port)
         throw(ParseError("Invalid URI port in $(_redacted(str))"))
     end
-    # After an authority the path is empty or starts with '/' (RFC 3986 section 3.3). The
-    # pattern leaves the rest of an authority it cannot split in the path instead, as in
-    # `http://[localhost]/` (host "") or `http://[::1]x/` (host "::1").
-    if !isabsent(uri.host) && !isempty(uri.path) && !startswith(uri.path, '/')
-        throw(ParseError("Invalid URI authority in $(_redacted(str))"))
-    end
     if strict
         ensurevalid(uri)
         uristring(uri) == str || throw(ParseError("URI does not round-trip: $(_redacted(str))"))
@@ -443,7 +374,7 @@ function parse_uri_reference(str::Union{String, SubString{String}};
     return uri
 end
 
-# The parser matches against `String` memory, so copy other string types.
+# Components are views into a String, so copy other string types.
 parse_uri_reference(str; strict = false) =
     parse_uri_reference(String(str); strict)
 
