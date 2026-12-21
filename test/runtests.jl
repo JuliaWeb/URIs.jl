@@ -5,26 +5,6 @@ include("uri.jl")
 include("url.jl")
 include("utils.jl")
 
-@testset "parser match-buffer lifetime" begin
-    # The child instruments PCRE's deallocator without changing this test process.
-    child = joinpath(@__DIR__, "parser_lifetime_child.jl")
-    project = dirname(Base.active_project())
-    @test success(`$(Base.julia_cmd()) --startup-file=no --threads=1 --project=$project $child`)
-end
-
-@testset "capture and remainder outlive a Unicode match" begin
-    subject = "α/path?q=1"
-    owner = URIs.RegexAndMatchData(r"^([^?]+)\?")
-    capture, remainder = try
-        @test URIs.exec(owner, subject)
-        URIs.group(1, owner, subject), URIs.nextbytes(owner, subject)
-    finally
-        finalize(owner)
-    end
-    @test capture == "α/path"
-    @test remainder == "q=1"
-end
-
 # https://github.com/JuliaWeb/URIs.jl/issues/42
 struct CustomString <: AbstractString
     str::String
@@ -119,4 +99,50 @@ allocated_normalization(p) = @allocated URIs.normpath(p)
     dotted = "/" * "a/"^100_000 * "../"^100_000
     @test URIs.normpath(dotted) == "/"
     @test @elapsed(URIs.normpath(dotted)) < 1.0
+end
+
+allocated_decodeplus(s) = @allocated URIs.decodeplus(s)
+
+@testset "pure-Julia URI parsing and decodeplus fast path" begin
+    # Invalid UTF-8 bytes are rejected.
+    @test_throws URIs.ParseError parse(URI, String(UInt8[0x68, 0x74, 0x74, 0x70, 0x3a, 0x2f, 0x2f, 0xff]))
+
+    # Check both the value and presence of each field independently of the scanner.
+    for (s, expected) in (
+        "" => (nothing, nothing, nothing, nothing, "", nothing, nothing),
+        ":foo" => (nothing, nothing, nothing, nothing, ":foo", nothing, nothing),
+        "a:b" => ("a", nothing, nothing, nothing, "b", nothing, nothing),
+        "//@:/?#" => (nothing, "", "", "", "/", "", ""),
+        "///é/🌟" => (nothing, nothing, "", nothing, "/é/🌟", nothing, nothing),
+        "http://u:p@[::1]:80/é?q=?#🌟" => ("http", "u:p", "::1", "80", "/é", "q=?", "🌟"),
+        "//[Vf.abc:d]/#" => (nothing, nothing, "Vf.abc:d", nothing, "/", nothing, ""),
+        "/a:b?x#f#z" => (nothing, nothing, nothing, nothing, "/a:b", "x", "f#z"),
+    )
+        wrapped = "α" * s * "ω"
+        for input in (s, SubString(wrapped, 3, prevind(wrapped, 3 + ncodeunits(s))))
+            u = parse(URI, input)
+            for (f, value) in zip((:scheme, :userinfo, :host, :port, :path, :query, :fragment), expected)
+                field = getfield(u, f)
+                @test URIs.isabsent(field) == isnothing(value)
+                @test field == something(value, "")
+            end
+        end
+    end
+
+    for bad in ("//[v.x:y]", "//[vz.x:y]", "//[v1.α:b]", "//[v1.a%20:b]", "//[v1:]")
+        @test isnothing(tryparse(URI, bad))
+    end
+
+    # Malformed authorities are rejected.
+    for bad in ("http://[localhost]/", "http://[::1]x/", "http://a[b]:80/", "http://[a:b", "http://[::1]:80:90/")
+        @test_throws URIs.ParseError parse(URI, bad)
+    end
+
+    # decodeplus skips allocating when '+' is absent.
+    for s in ("", "plain", "a=1&b=2", "hello%20world")
+        @test URIs.decodeplus(s) === s
+        allocated_decodeplus(s)
+        @test allocated_decodeplus(s) == 0
+    end
+    @test URIs.decodeplus("a+b+c") == "a b c"
 end
