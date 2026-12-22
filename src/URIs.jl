@@ -577,9 +577,15 @@ convention — see [RFC 3986](https://tools.ietf.org/html/rfc3986#section-3.4).
 """
 queryparams(uri::URI) = queryparams(uri.query)
 
+@static if isdefined(Base, :eachsplit)
+    _queryentries(q) = eachsplit(q, '&'; keepempty=false)
+else
+    _queryentries(q) = split(q, '&'; keepempty=false)
+end
+
 function queryparams(q::AbstractString)
     params = Dict{String,String}()
-    for entry in split(q, "&"; keepempty=false)
+    for entry in _queryentries(q)
         pair = _queryparampair(entry)
         params[pair.first] = pair.second
     end
@@ -600,7 +606,7 @@ queryparampairs(uri::URI) = queryparampairs(uri.query)
 
 function queryparampairs(q::AbstractString)
     params = Pair{String,String}[]
-    for entry in split(q, "&"; keepempty=false)
+    for entry in _queryentries(q)
         push!(params, _queryparampair(entry))
     end
     return params
