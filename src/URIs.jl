@@ -557,15 +557,28 @@ convention — see [RFC 3986](https://tools.ietf.org/html/rfc3986#section-3.4).
 """
 queryparams(uri::URI) = queryparams(uri.query)
 
-@static if isdefined(Base, :eachsplit)
-    _queryentries(q) = eachsplit(q, '&'; keepempty=false)
-else
-    _queryentries(q) = split(q, '&'; keepempty=false)
+# Scan '&'-separated entries directly so `SubString` queries and all Julia
+# versions avoid split allocations.
+function _eachqueryentry(f::F, q::AbstractString) where {F}
+    i = firstindex(q)
+    stop = ncodeunits(q)
+    while i <= stop
+        amp = findnext('&', q, i)
+        if amp === nothing
+            f(SubString(q, i))
+            break
+        end
+        if i < amp
+            f(SubString(q, i, prevind(q, amp)))
+        end
+        i = nextind(q, amp)
+    end
+    return nothing
 end
 
 function queryparams(q::AbstractString)
     params = Dict{String,String}()
-    for entry in _queryentries(q)
+    _eachqueryentry(q) do entry
         pair = _queryparampair(entry)
         params[pair.first] = pair.second
     end
@@ -586,7 +599,7 @@ queryparampairs(uri::URI) = queryparampairs(uri.query)
 
 function queryparampairs(q::AbstractString)
     params = Pair{String,String}[]
-    for entry in _queryentries(q)
+    _eachqueryentry(q) do entry
         push!(params, _queryparampair(entry))
     end
     return params

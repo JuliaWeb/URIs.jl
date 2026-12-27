@@ -603,6 +603,29 @@ urltests = URLTest[
         @test queryparams(q) == Dict("a" => "b=c", "b" => "", "flag" => "", "" => "v")
         @test queryparampairs(q) == ["a" => "☺", "b" => "", "flag" => "", "" => "v", "a" => "b=c"]
         @test_throws ArgumentError queryparampairs("a=b&&bad=%GG&")
+        @test queryparams(Test.GenericString("a=1&&b=2")) == Dict("a" => "1", "b" => "2")
+        @test queryparampairs(SubString("é?a=1&b=☺", 4)) == ["a" => "1", "b" => "☺"]
+        function scan_bytes(s, acc::Vector{Int})
+            acc[1] = 0
+            URIs._eachqueryentry(s) do entry
+                acc[1] += ncodeunits(entry)
+            end
+            return acc[1]
+        end
+        scan_alloc(s, acc) = @allocated scan_bytes(s, acc)
+        query_alloc(f::F, x) where {F} = @allocated f(x)
+        uri = URI("https://example.com/?a=1&b=2&c=3&d=4&e=5&a=6")
+        qstr = String(uri.query)
+        acc = [0]
+        for (s, expected_bytes) in (("", 0), ("&&", 0), (qstr, 18), (uri.query, 18))
+            @test scan_bytes(s, acc) == expected_bytes
+            @test scan_alloc(s, acc) == 0
+        end
+        for f in (queryparams, queryparampairs)
+            query_alloc(f, uri)
+            query_alloc(f, qstr)
+            @test query_alloc(f, uri) == query_alloc(f, qstr)
+        end
     end
 
     @testset "Parse Errors" begin
