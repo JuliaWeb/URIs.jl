@@ -49,8 +49,17 @@ function _is_valid_host(s::AbstractString)
     # The parser removes brackets from IP literals, so ':' distinguishes them
     # from registered names here.
     occursin(':', s) || return _is_valid_encoded_component(s, _is_reg_name_char)
-    first(s) in "vV" && return occursin(r"^[vV][0-9A-Fa-f]+\.[-A-Za-z0-9._~!$&'()*+,;=:]+$", s)
+    first(s) in "vV" && return _is_ipvfuture(s)
     return _is_ipv6_literal(s)
+end
+
+# RFC 3986 IPvFuture after the initial "v" or "V".
+function _is_ipvfuture(s)
+    dot = findfirst('.', s)
+    dot === nothing && return false
+    2 < dot < lastindex(s) || return false
+    all(_is_hex_digit, SubString(s, 2, prevind(s, dot))) || return false
+    return all(_is_userinfo_char, SubString(s, dot + 1))
 end
 
 # RFC 3986 section 3.2.2 IPv6address, with an optional RFC 6874 zone ID ("%25" and the
@@ -134,7 +143,6 @@ end
 
 const DEBUG_LEVEL = Ref(0)
 include("debug.jl")
-include("parseutils.jl")
 
 struct ParseError <: Exception
     msg::String
@@ -250,45 +258,72 @@ end
 URI(;kw...) = URI(emptyuri; kw...)
 URI(str::AbstractString; kw...) = isempty(kw) ? parse(URI, str) : URI(URI(str); kw...)
 
-# Based on regex from RFC 3986:
-# https://tools.ietf.org/html/rfc3986#appendix-B
-function uri_reference_regex_f()
-    RegexAndMatchData(r"""^
-    (?: ([^:/?#]+) :) ?                     # 1. scheme
-    (?: // (?: ([^/?#@]*) @) ?              # 2. userinfo
-           (?| (?: \[ ([^:\]]*:[^\]]*) \] ) # 3. host (ipv6)
-             | ([^:/?#\[]*) )               # 3. host
-           (?: : ([^/?#]*) ) ? ) ?          # 4. port
-    ([^?#]*)                                # 5. path
-    (?: \?([^#]*) ) ?                       # 6. query
-    (?: [#](.*) ) ?                         # 7. fragment
-    $"""x)
+# Delimiters are ASCII, so the first match and the exclusive end are both
+# character boundaries, even for a view into a larger UTF-8 string.
+@inline function _scan_uri(bytes, i, stop, delimiters)
+    @inbounds while i < stop && !(bytes[i] in delimiters)
+        i += 1
+    end
+    return i
 end
 
-if isdefined(Base, :OncePerTask)
-    const task_local_regex = OncePerTask{RegexAndMatchData}(uri_reference_regex_f)
-else
-    const uri_reference_regex = RegexAndMatchData[]
-    function access_threaded(f, v::Vector)
-        tid = Threads.threadid()
-        0 < tid <= length(v) || _length_assert()
-        if @inbounds isassigned(v, tid)
-            @inbounds x = v[tid]
-        else
-            x = f()
-            @inbounds v[tid] = x
+@inline _component(str, lo, stop) = SubString(str, lo, prevind(str, stop))
+
+# Split a URI reference (RFC 3986 Appendix B). Validation is shared with
+# component-based construction. A missing delimiter leaves its field absent,
+# whereas an explicit delimiter can introduce a present, empty component.
+function _parse_uri_components(str)
+    bytes = codeunits(str)
+    stop = length(bytes) + 1
+    pos = 1
+    scheme = userinfo = host = port = query = fragment = absent
+
+    i = _scan_uri(bytes, pos, stop, UInt8.((':', '/', '?', '#')))
+    if pos < i < stop && bytes[i] == UInt8(':')
+        scheme = _component(str, pos, i)
+        pos = i + 1
+    end
+
+    if pos + 1 < stop && bytes[pos] == bytes[pos + 1] == UInt8('/')
+        pos += 2
+        auth_end = _scan_uri(bytes, pos, stop, UInt8.(('/', '?', '#')))
+        at = _scan_uri(bytes, pos, auth_end, (UInt8('@'),))
+        if at < auth_end
+            userinfo = _component(str, pos, at)
+            pos = at + 1
         end
-        return x
-    end
-    @noinline _length_assert() =  @assert false "0 < tid <= v"
 
-    task_local_regex() = access_threaded(uri_reference_regex_f, uri_reference_regex)
-
-    function __init__()
-        nt = isdefined(Base.Threads, :maxthreadid) ? Threads.maxthreadid() : Threads.nthreads()
-        resize!(empty!(uri_reference_regex), nt)
-        return
+        if pos < auth_end && bytes[pos] == UInt8('[')
+            close = _scan_uri(bytes, pos + 1, auth_end, (UInt8(']'),))
+            host = _component(str, pos + 1, close)
+            # The unbracketed representation distinguishes literals by ':'.
+            if close == auth_end || !occursin(':', host)
+                throw(ParseError("Invalid URI authority in $(_redacted(str))"))
+            end
+            pos = close + 1
+        else
+            colon = _scan_uri(bytes, pos, auth_end, (UInt8(':'),))
+            host = _component(str, pos, colon)
+            pos = colon
+        end
+        if pos < auth_end
+            bytes[pos] == UInt8(':') || throw(ParseError("Invalid URI authority in $(_redacted(str))"))
+            port = _component(str, pos + 1, auth_end)
+            pos = auth_end
+        end
     end
+
+    i = _scan_uri(bytes, pos, stop, (UInt8('?'), UInt8('#')))
+    path = _component(str, pos, i)
+    if i < stop && bytes[i] == UInt8('?')
+        pos = i + 1
+        i = _scan_uri(bytes, pos, stop, (UInt8('#'),))
+        query = _component(str, pos, i)
+    end
+    if i < stop
+        fragment = _component(str, i + 1, stop)
+    end
+    return URI(str, scheme, userinfo, host, port, path, query, fragment)
 end
 
 
@@ -319,17 +354,8 @@ function parse_uri_reference(str::Union{String, SubString{String}};
         ))
         rethrow()
     end
-    uri_reference_re = task_local_regex()
-    if !exec(uri_reference_re, str)
-        throw(ParseError("URI contains invalid character"))
-    end
-    uri = URI(str, group(1, uri_reference_re, str, absent),
-                   group(2, uri_reference_re, str, absent),
-                   group(3, uri_reference_re, str, absent),
-                   group(4, uri_reference_re, str, absent),
-                   group(5, uri_reference_re, str, absent),
-                   group(6, uri_reference_re, str, absent),
-                   group(7, uri_reference_re, str, absent))
+    isvalid(str) || throw(ParseError("URI contains invalid character"))
+    uri = _parse_uri_components(str)
     if !isabsent(uri.userinfo) && !_is_valid_userinfo(uri.userinfo)
         throw(ParseError("Invalid URI userinfo in $(_redacted(str))"))
     end
@@ -341,12 +367,6 @@ function parse_uri_reference(str::Union{String, SubString{String}};
     if !isabsent(uri.port) && !all(_is_ascii_digit, uri.port)
         throw(ParseError("Invalid URI port in $(_redacted(str))"))
     end
-    # After an authority the path is empty or starts with '/' (RFC 3986 section 3.3). The
-    # pattern leaves the rest of an authority it cannot split in the path instead, as in
-    # `http://[localhost]/` (host "") or `http://[::1]x/` (host "::1").
-    if !isabsent(uri.host) && !isempty(uri.path) && !startswith(uri.path, '/')
-        throw(ParseError("Invalid URI authority in $(_redacted(str))"))
-    end
     if strict
         ensurevalid(uri)
         uristring(uri) == str || throw(ParseError("URI does not round-trip: $(_redacted(str))"))
@@ -354,7 +374,7 @@ function parse_uri_reference(str::Union{String, SubString{String}};
     return uri
 end
 
-# The parser matches against `String` memory, so copy other string types.
+# Components are views into a String, so copy other string types.
 parse_uri_reference(str; strict = false) =
     parse_uri_reference(String(str); strict)
 
@@ -645,6 +665,16 @@ end
                           (isascii(c) && (isletter(c) || isnumeric(c)))
 
 """
+    URIs.isunreserved(c::Char) -> Bool
+
+Return `true` for the ASCII letters, digits, and `-._~` characters defined as
+unreserved by [RFC 3986 §2.3](https://www.rfc-editor.org/rfc/rfc3986#section-2.3).
+Use `escapeuri(text, URIs.isunreserved)` to preserve `~`. The default
+`escapeuri(text)` encodes it as `%7E`.
+"""
+@inline isunreserved(c::Char) = _is_unreserved(c)
+
+"""
     escapeuri(x)
 
 Apply URI percent-encoding to escape special characters in `x`.
@@ -660,12 +690,12 @@ escapeuri(c::Char) = escapeuri(string(c), _ -> false)
 # is percent-encoded byte by byte. Writing bytes keeps this method resolvable under
 # `--trim`; `join` over a generator reaches `Base.AnnotatedString`, which trimming
 # cannot resolve.
-function escapeuri(str::AbstractString, safe::Function=issafe)
+function escapeuri(str::AbstractString, safe::F=issafe) where {F<:Function}
     s = str isa Union{String,SubString{String}} ? str : String(codeunits(str))
     bytes = codeunits(s)
     firstescape = 1
     # Built-in policies keep only ASCII bytes, so their safe prefix can be copied.
-    if s isa String && (safe === issafe || safe === ispathsafe)
+    if s isa String && (safe === issafe || safe === ispathsafe || safe === isunreserved)
         while firstescape <= length(bytes) && safe(Char(bytes[firstescape]))
             firstescape += 1
         end
@@ -710,10 +740,21 @@ escapeuri(key, value) = string(escapeuri(key), "=", escapeuri(value))
 escapeuri(key, values::Vector) = escapeuri(key => v for v in values)
 escapeuri(nt::NamedTuple) = escapeuri(pairs(nt))
 escapeuri(p::Pair) = escapeuri((p,))
-# Fallback method that expects the query argument to iterate key-value pairs
-escapeuri(query) = isempty(query) ? absent : join((escapeuri(k, v) for (k,v) in query), "&")
+# Fallback method that expects the query argument to iterate key-value pairs.
+# Write directly to an IOBuffer rather than `join` over a generator so query
+# encoding stays resolvable under `juliac --trim=safe`.
+function escapeuri(query)
+    io = IOBuffer()
+    first_entry = true
+    for (k, v) in query
+        first_entry || write(io, UInt8('&'))
+        first_entry = false
+        write(io, escapeuri(k, v))
+    end
+    return first_entry ? absent : String(take!(io))
+end
 
-decodeplus(q) = replace(q, '+' => ' ')
+decodeplus(q) = findfirst('+', q) === nothing ? q : replace(q, '+' => ' ')
 
 """
     unescapeuri(str)
