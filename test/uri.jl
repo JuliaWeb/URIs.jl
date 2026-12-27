@@ -608,6 +608,32 @@ urltests = URLTest[
         @test queryparampairs(URI("http://example.com"))::Vector{Pair{String, String}} == Vector()
         @test queryparampairs(URI("http://example.com?a=b&a=c&a=d")) == ["a" => "b", "a" => "c", "a" => "d"]
         @test queryparampairs("token=a=b") == ["token" => "a=b"]
+        for q in ("", "&&", SubString("path?&&", 6))
+            @test isempty(queryparams(q))
+            @test isempty(queryparampairs(q))
+        end
+        q = SubString("path?&a=☺&&b=&flag&=v&a=b=c&", 6)
+        @test queryparams(q) == Dict("a" => "b=c", "b" => "", "flag" => "", "" => "v")
+        @test queryparampairs(q) == ["a" => "☺", "b" => "", "flag" => "", "" => "v", "a" => "b=c"]
+        @test_throws ArgumentError queryparampairs("a=b&&bad=%GG&")
+        @test queryparams(Test.GenericString("a=1&&b=2")) == Dict("a" => "1", "b" => "2")
+        @test queryparampairs(SubString("é?a=1&b=☺", 4)) == ["a" => "1", "b" => "☺"]
+    end
+
+    @testset "Query allocations" begin
+        # Repeating an empty key and value needs no new strings or dictionary entries.
+        # Extra allocations here would indicate buffering or per-entry iterator overhead.
+        q = "=&"^32
+        uri = URI("/?" * q * "#ignored")
+        @test queryparams(uri) == queryparams(q) == Dict("" => "")
+        @test queryparampairs(uri) == fill("" => "", 32)
+        query_alloc(f::F, x) where {F} = @allocated f(x)
+        for f in (queryparams, queryparampairs)
+            query_alloc(f, uri)
+            query_alloc(f, q)
+            @test query_alloc(f, uri) == query_alloc(f, q)
+        end
+        @test query_alloc(queryparams, q) == query_alloc(queryparams, "=")
     end
 
     @testset "Parse Errors" begin

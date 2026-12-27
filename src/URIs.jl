@@ -576,15 +576,7 @@ Note that this is not part of the formal URI grammar, merely a common parsing
 convention — see [RFC 3986](https://tools.ietf.org/html/rfc3986#section-3.4).
 """
 queryparams(uri::URI) = queryparams(uri.query)
-
-function queryparams(q::AbstractString)
-    params = Dict{String,String}()
-    for entry in split(q, "&"; keepempty=false)
-        pair = _queryparampair(entry)
-        params[pair.first] = pair.second
-    end
-    return params
-end
+queryparams(q::AbstractString) = _parsequery!(Dict{String,String}(), q)
 
 """
     queryparampairs(::URI) -> Vector{Pair{String, String}}
@@ -597,11 +589,20 @@ Note that this is not part of the formal URI grammar, merely a common parsing
 convention — see [RFC 3986](https://tools.ietf.org/html/rfc3986#section-3.4).
 """
 queryparampairs(uri::URI) = queryparampairs(uri.query)
+queryparampairs(q::AbstractString) = _parsequery!(Pair{String,String}[], q)
 
-function queryparampairs(q::AbstractString)
-    params = Pair{String,String}[]
-    for entry in split(q, "&"; keepempty=false)
-        push!(params, _queryparampair(entry))
+# Scan nonempty entries directly. Even eachsplit can allocate per entry
+# when the query is a SubString, as it is for a URI.
+function _parsequery!(params, q::AbstractString)
+    i = firstindex(q)
+    stop = ncodeunits(q) + 1
+    while i < stop
+        j = something(findnext('&', q, i), stop)
+        if i < j
+            push!(params, _queryparampair(_component(q, i, j)))
+        end
+        j == stop && break
+        i = nextind(q, j)
     end
     return params
 end

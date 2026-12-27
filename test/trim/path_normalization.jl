@@ -15,6 +15,11 @@ function @main(args::Vector{String})::Cint
     escapeuri("a~b/c", URIs.isunreserved) == "a~b%2Fc" || return 1
     escapeuri(["k" => "v 1", "p" => path]) == "k=v%201&p=" * escapeuri(path) || return 1
     escapeuri("tag", ["x y", "z"]) == "tag=x%20y&tag=z" || return 1
-    URI(; scheme="https", host="example.test", path="/q", query=["p" => path]).query == "p=" * escapeuri(path) || return 1
+    query = "p=" * escapeuri(path)
+    URI(; scheme="https", host="example.test", path="/q", query=["p" => path]).query == query || return 1
+    queryparams(query)["p"] == path || return 1
+    uri = URI("/q?" * query * "&&p=a+b#end")
+    queryparampairs(uri) == ["p" => path, "p" => "a b"] || return 1
+    queryparams(uri)["p"] == "a b" || return 1
     return 0
 end
